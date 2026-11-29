@@ -158,6 +158,11 @@ export async function getDisks() {
     // Only real block devices: skips tmpfs, proc, cgroup and overlay layers.
     if (!device.startsWith('/dev/')) continue;
     if (/^\/(proc|sys|dev|run)(\/|$)/.test(mount)) continue;
+    // snap packages are loopback-mounted squashfs images with a fixed, full
+    // "usage". They are not user storage, and listing them made the panel look
+    // like the disk was 100% full.
+    if (/^\/snap(\/|$)/.test(mount) || /^\/dev\/loop\d+$/.test(device)) continue;
+    if (/^\/(var\/lib\/snapd|var\/snap)(\/|$)/.test(mount)) continue;
     if (seen.has(mount)) continue;
     seen.add(mount);
 
@@ -179,7 +184,21 @@ export async function getDisks() {
       /* unreadable mount (permissions or vanished) — skip */
     }
   }
-  return results.sort((a, b) => b.size - a.size);
+
+  // Bind mounts and subvolumes report the same device several times (e.g. the
+  // console's own /etc/letsencrypt and /etc/nginx directories showed up as
+  // separate "disks" because they are bind-mounted from /dev/vda1). Report each
+  // block device once, keeping its shortest mount path — that is the one a user
+  // thinks of as the filesystem root for that device.
+  const byDevice = new Map();
+  for (const entry of results) {
+    const existing = byDevice.get(entry.filesystem);
+    if (!existing || entry.mount.length < existing.mount.length) {
+      byDevice.set(entry.filesystem, entry);
+    }
+  }
+
+  return [...byDevice.values()].sort((a, b) => b.size - a.size);
 }
 
 /* ------------------------------------------------------------------ */
