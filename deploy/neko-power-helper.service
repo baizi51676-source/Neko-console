@@ -1,0 +1,17 @@
+[Unit]
+Description=Neko-console privileged helper (host power control)
+Documentation=https://github.com/baizi51676-source/Neko-console
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/local/lib/neko-console/bin/power-helper
+TimeoutStartSec=60
+
+# Needs to signal logind and write the state dir.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/neko-console/helper /run/systemd
+# No CAP_KILL restriction: the helper kills its own countdown process.

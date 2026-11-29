@@ -81,7 +81,7 @@ ProtectHome=true
 /usr/local/lib/neko-console/bin/nginx-helper
 /usr/local/lib/neko-console/bin/db-helper
 /usr/local/lib/neko-console/bin/cert-helper
-/etc/systemd/system/neko-{nginx,db,cert}-helper.{service,path}
+/etc/systemd/system/neko-{nginx,db,cert,power}-helper.{service,path}
 ```
 
 检查状态：
@@ -102,9 +102,103 @@ sudo systemctl restart neko-nginx-helper.path
 
 ---
 
-## 三、网站管理（M1）
+## 三、电源控制
 
-### 3.1 托管目录
+### 3.1 为什么不直接用 systemctl
+
+`systemctl reboot` / `poweroff` 需要 root（或 `org.freedesktop.login1.reboot` 的
+polkit 授权）。服务跑在 `NoNewPrivileges=true` 下，直接调用会得到：
+
+```
+Failed to reboot system via logind: Interactive authentication required.
+```
+
+和 nginx / 数据库 / 证书一样，走 `neko-power-helper`（systemd path unit 触发的
+root 脚本）。
+
+### 3.2 倒计时必须活在 systemd 里
+
+这是本模块最容易做错的地方，也是它最初失效的原因。
+
+第一版把倒计时写成 Node 的 `setTimeout`。问题：控制台重启（或崩溃）会让定时器
+消失，而 UI 已经告诉用户「20 秒后重启」——结果什么也没发生。
+
+第二版改成 `setsid script &` 让脚本脱离进程。**同样不行**：helper 运行在
+`neko-power-helper.service` 的 cgroup 里，systemd 在单元停止时会杀掉整个 cgroup，
+`setsid` / `nohup` / 后台化都逃不掉。表现是 helper 返回了一个有效 PID，那个进程
+其实已经死了。
+
+正确做法是 `systemd-run --on-active`，创建一个**独立的 transient timer 单元**：
+
+```sh
+systemd-run --unit=neko-power-<token> --on-active=20s \
+  --timer-property=AccuracySec=1s \
+  /bin/systemctl reboot --no-block
+```
+
+时钟和进程都由 systemd 拥有，控制台重启不影响。取消就是
+`systemctl stop <unit>.timer`。
+
+验证方式（不碰真实电源）：
+
+```sh
+# 确认机制到点真的会执行
+systemd-run --unit=firing-test --on-active=8s /bin/touch /tmp/fired
+sleep 12 && ls /tmp/fired     # 存在即证明
+```
+
+实测 8 秒定时器准确触发。
+
+### 3.3 不要被 stock Ubuntu 的 inhibitor 挡住
+
+面板原本用 `systemctl list-jobs` 判断「有任务在跑」，任何输出都当成忙。这会误拒
+正常请求。
+
+改用 `systemd-inhibit --list --what=shutdown`，但**要看 MODE 列**：
+
+| MODE | 含义 | 是否阻止 |
+|---|---|---|
+| `block` | 直到 inhibitor 退出才允许 | 是，应拒绝 |
+| `delay` | 短暂宽限后执行 | 否，不该拒绝 |
+
+每台 Ubuntu 服务器都有 `unattended-upgrades` 的 `shutdown` inhibitor，模式是
+**delay**。把它当成阻塞，会让电源功能开箱即不可用——这正是修复掉的那个 bug。
+
+### 3.4 三层防护
+
+| 层 | 作用 |
+|---|---|
+| 重新输入密码 | 会话 cookie 被盗不足以关机（避免变成拒绝服务） |
+| 20 秒可取消倒计时 | 误点还有救 |
+| journal 记录 | 机器没回来也有审计线索 |
+
+### 3.5 验证状态
+
+`scripts/power-check.mjs`，在 VPS 上 19/19 通过：
+
+| 项目 | 状态 |
+|---|---|
+| 能力检测（可重启 / 可关机 / 20 秒） | ✅ |
+| 拒绝无密码 / 错误密码 / 非法操作 | ✅ |
+| 调度返回 token 与触发时间 | ✅ |
+| **systemd transient 定时器已创建** | ✅ |
+| pending 列表包含该 token | ✅ |
+| 取消成功 | ✅ |
+| **取消后定时器已从 systemd 移除** | ✅ |
+| 重复取消返回 false | ✅ |
+| 关机调度同样可取消 | ✅ |
+| 定时器到点真的执行（8 秒测试） | ✅ |
+
+浏览器端也走通了完整流程：打开对话框 → 选重启 → 输密码 → 提交 → 左下角出现
+「28s 后重启」横幅 → 点 × 取消 → 横幅消失、pending 归零、零控制台错误。
+
+> 全部测试都会在调度后立即取消，从未让倒计时自然走完——那会真的重启机器。
+
+---
+
+## 四、网站管理（M1）
+
+### 4.1 托管目录
 
 控制台**不碰** `/etc/nginx/sites-enabled/` 下你手写的文件。它有自己的目录：
 
@@ -115,7 +209,7 @@ sudo systemctl restart neko-nginx-helper.path
 
 面板里删站点只会删 `neko-sites/` 下带 marker 的文件。手写文件即使同名也不会被删。
 
-### 3.2 改动流程
+### 4.2 改动流程
 
 每次保存都走同一条路径：
 
@@ -129,7 +223,7 @@ sudo systemctl restart neko-nginx-helper.path
 原子写入同样重要 —— 直接写活动配置文件时，nginx 可能在写入中途 reload 并读到
 截断的文件，导致整个 nginx 挂掉。
 
-### 3.3 能力边界
+### 4.3 能力边界
 
 | 支持 | 不支持 |
 |---|---|
@@ -141,9 +235,9 @@ sudo systemctl restart neko-nginx-helper.path
 
 ---
 
-## 四、SSL 证书（M3）
+## 五、SSL 证书（M3）
 
-### 4.1 webroot 而非 --nginx
+### 5.1 webroot 而非 --nginx
 
 用 `certbot certonly --webroot`，不用 `--nginx` 插件。原因：插件会**改写 server
 block**，与控制台自己的渲染逻辑打架（两个写者，一个文件）。webroot 只往
@@ -155,7 +249,7 @@ block**，与控制台自己的渲染逻辑打架（两个写者，一个文件�
 - 80 端口可从外网访问（NAT 后需要端口映射）
 - 该域名的站点已存在，或至少 nginx 在运行
 
-### 4.2 续期不在 Node 里
+### 5.2 续期不在 Node 里
 
 面板**不**在 Node 进程内跑定时器。续期由 systemd timer 完成：
 
@@ -170,7 +264,7 @@ systemctl list-timers neko-cert-renew.timer
 面板只做**巡检**（读取 `notAfter`，剩余天数 ≤14 天报警），不触发续期 ——
 刷个页面不应该产生副作用。
 
-### 4.3 验证状态
+### 5.3 验证状态
 
 管道已完整验证，只差「域名真的指向这台机器」这一步。
 
@@ -213,9 +307,9 @@ Some challenges have failed.
 
 ---
 
-## 五、数据库管理（M2）
+## 六、数据库管理（M2）
 
-### 5.1 范围
+### 6.1 范围
 
 只做生命周期：
 
@@ -225,7 +319,7 @@ Some challenges have failed.
 **不做**表结构浏览、SQL 执行、导入导出。需要这些请用 phpMyAdmin（约 50 MB）
 或 pgAdmin —— 把一个 SQL 控制台放在 Web 登录后面，攻击面比整个面板都大。
 
-### 5.2 PostgreSQL 的隔离（重要）
+### 6.2 PostgreSQL 的隔离（重要）
 
 MySQL 侧很直接：账号只被 `GRANT` 到自己那个库。PostgreSQL 侧有个默认行为需要
 显式处理。
@@ -252,12 +346,12 @@ GRANT CONNECT ON DATABASE postgres TO <原有角色>;
 > 不是 `t`/`f`。按 `t`/`f` 比较会让校验永远失败，并且报出误导性的
 > 「无法收紧权限」—— 这个 bug 自己拦住了一次本已正确的实现。
 
-### 5.3 密码不落库
+### 6.3 密码不落库
 
 密码在 Node 侧生成，通过辅助程序传给数据库，然后**只在响应里返回一次**。
 控制台的 SQLite 里没有任何数据库密码。丢了就重置，面板无法帮你找回。
 
-### 5.4 备份
+### 6.4 备份
 
 `mysqldump --single-transaction` / `pg_dump --no-owner --clean --if-exists`，
 压缩后记录 SHA-256。全量备份会**自动发现两个引擎**的所有数据库，不需要你在面板里
@@ -265,16 +359,16 @@ GRANT CONNECT ON DATABASE postgres TO <原有角色>;
 
 ---
 
-## 六、计划任务（M4）
+## 七、计划任务（M4）
 
-### 6.1 不用 crontab
+### 7.1 不用 crontab
 
 任务存在 SQLite，Node 内每 10 秒 tick 一次检查。理由：
 
 - 执行记录与输出能显示在面板里，crontab 做不到
 - 命令不会变成磁盘上的 shell 字符串，没有 crontab 注入面
 
-### 6.2 命令形式
+### 7.2 命令形式
 
 `command` 字段**不接受 shell 字符串**，只有两种：
 
@@ -290,7 +384,7 @@ action.backup.run | cat    # 同理
 $(whoami)                  # 同理
 ```
 
-### 6.3 调度表达式
+### 7.3 调度表达式
 
 - `every:<秒>` —— 最小 60 秒（更短容易把主机压垮）
 - 5 段 cron —— 支持 `*`、数字、范围 `1-5`、步进 `*/10`、列表 `1,3,5`、月份/星期英文名
@@ -299,9 +393,9 @@ $(whoami)                  # 同理
 
 ---
 
-## 七、备份（M5）
+## 八、备份（M5）
 
-### 7.1 两类归档
+### 8.1 两类归档
 
 | 类型 | 方式 | 一致性保证 |
 |---|---|---|
@@ -311,12 +405,12 @@ $(whoami)                  # 同理
 每个归档计算 SHA-256，存进 `backups` 表。面板的「校验」按钮重新算一遍比对 ——
 没人验证过的备份只是希望，不是备份。
 
-### 7.2 保留策略
+### 8.2 保留策略
 
 按类型分别保留最近 5 份（`NEKO_BACKUP_KEEP` 可改）。分开计数，避免高频的数据库
 备份把站点备份挤掉。
 
-### 7.3 不做离线上传
+### 8.3 不做离线上传
 
 备份都在本机 `/var/backups/neko-console`。**磁盘故障时备份一起丢失。**
 重要数据请自行：
@@ -331,7 +425,7 @@ rclone sync /var/backups/neko-console/ remote:neko-backups
 
 ---
 
-## 八、权限清单
+## 九、权限清单
 
 安装脚本会创建：
 
@@ -352,7 +446,7 @@ rclone sync /var/backups/neko-console/ remote:neko-backups
 
 ---
 
-## 九、systemd 单元
+## 十、systemd 单元
 
 `neko-console.service` 的沙箱设置：
 
@@ -375,7 +469,7 @@ Environment=NEKO_DB_FILE=/var/lib/neko-console/neko.sqlite
 
 ---
 
-## 十、故障排查
+## 十一、故障排查
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
@@ -389,7 +483,7 @@ Environment=NEKO_DB_FILE=/var/lib/neko-console/neko.sqlite
 
 ---
 
-## 十一、升级
+## 十二、升级
 
 ```sh
 cd Neko-console && git pull
@@ -401,7 +495,7 @@ SQLite schema 用 `CREATE TABLE IF NOT EXISTS`，升级不会丢数据。新增�
 
 ---
 
-## 十二、卸载
+## 十三、卸载
 
 ```sh
 sudo ./deploy/install.sh --uninstall

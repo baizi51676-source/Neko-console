@@ -183,14 +183,14 @@ install_helpers() {
   install -d -m 0755 /usr/local/lib/neko-console/bin
   install -d -m 0755 -o "$SERVICE_USER" -g "$SERVICE_USER" /var/lib/neko-console/helper
 
-  for helper in nginx-helper db-helper cert-helper; do
+  for helper in nginx-helper db-helper cert-helper power-helper; do
     if [ -f "$SRC_DIR/deploy/$helper.sh" ]; then
       install -m 0755 -o root -g root "$SRC_DIR/deploy/$helper.sh" "/usr/local/lib/neko-console/bin/$helper"
       ok "安装 $helper"
     fi
   done
 
-  for unit in neko-nginx-helper neko-db-helper neko-cert-helper; do
+  for unit in neko-nginx-helper neko-db-helper neko-cert-helper neko-power-helper; do
     if [ -f "$SRC_DIR/deploy/$unit.service" ]; then
       install -m 0644 -o root -g root "$SRC_DIR/deploy/$unit.service" "/etc/systemd/system/$unit.service"
       install -d -m 0755 "/etc/systemd/system/$unit.service.d"
@@ -217,6 +217,7 @@ RATELIMIT
   install -d -m 0755 /var/www/neko-acme/.well-known/acme-challenge
   install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" /var/backups/neko-console
   install -d -m 0755 /etc/neko-console/jobs
+  install -d -m 0755 -o "$SERVICE_USER" -g "$SERVICE_USER" /var/lib/neko-console/helper/power-state
 
   systemctl daemon-reload
   ok "特权辅助程序就绪"

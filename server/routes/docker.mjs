@@ -249,7 +249,7 @@ export function registerDockerRoutes(route, ctx) {
   /* ---------------- power ---------------- */
 
   route('GET', '/api/power', async ({ res, sendOk }) => {
-    sendOk(res, { ...powerCapabilities(), pending: pendingActions() });
+    sendOk(res, { ...powerCapabilities(), pending: await pendingActions() });
   });
 
   route('POST', '/api/power', async ({ res, body, sendOk }) => {
@@ -266,6 +266,9 @@ export function registerDockerRoutes(route, ctx) {
 
   route('POST', '/api/power/cancel', async ({ res, body, sendOk }) => {
     const payload = await body();
-    sendOk(res, { cancelled: cancelPowerAction(String(payload.token ?? ''), log) });
+    // `cancelPowerAction` is async (it goes through the privileged helper); the
+    // missing await here serialised a Promise as `{}`, so the UI saw a truthy
+    // object instead of false and never reported a failed cancel.
+    sendOk(res, { cancelled: await cancelPowerAction(String(payload.token ?? ''), log) });
   });
 }
